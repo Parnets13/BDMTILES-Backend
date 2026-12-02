@@ -1,6 +1,12 @@
 import 'dotenv/config';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import mongoose from 'mongoose';
 import express from 'express';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const BUILD_DIR = path.join(__dirname, 'build');
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
@@ -122,18 +128,17 @@ app.use(cookieParser());
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 
 // Root route welcome message
-app.get('/', (req, res) => {
-  res.json({
-    success: true,
-    message: 'BDMTILES API Server',
-    version: '1.0.0',
-    endpoints: {
-      health: '/api/v1/health',
-      api: '/api/v1',
-    },
-  });
-});
-
+// app.get('/', (req, res) => {
+//   res.json({
+//     success: true,
+//     message: 'BDMTILES API Server',
+//     version: '1.0.0',
+//     endpoints: {
+//       health: '/api/v1/health',
+//       api: '/api/v1',
+//     },
+//   });
+// });
 // Liveness plus database readiness. Returning 503 prevents callers from
 // treating an HTTP listener with an unavailable database as healthy.
 app.get('/api/v1/health', (req, res) => {
@@ -237,9 +242,11 @@ app.use('/api/v1/performance', performanceRoutes);
 app.use('/uploads/supplier-credit-notes', (_req, res) => res.status(404).json({ success: false, message: 'Not found.' }));
 app.use('/uploads', express.static('uploads'));
 
-// 404
-app.use((req, res) => {
-  res.status(404).json({ success: false, message: `Route ${req.method} ${req.originalUrl} not found` });
+// Serve the compiled frontend for every non-API route (SPA fallback).
+// This must come after all API routes so /api/v1/* is never intercepted here.
+app.use(express.static(BUILD_DIR));
+app.get('*path', (req, res) => {
+  res.sendFile(path.join(BUILD_DIR, 'index.html'));
 });
 
 // Error handler
