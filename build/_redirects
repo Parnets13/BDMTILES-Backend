@@ -6,7 +6,7 @@
 # (Safari by default, Chrome/Brave increasingly); the silent token refresh then
 # always failed and users were signed out on the first request after the
 # 15-minute access token expired — most visibly on Save/Add.
-/api/*    https://bdmtiles-backend-tm6p.onrender.com/api/:splat    200
+/api/*    https://crm.bdmtiles.com/api/:splat    200
 
 # SPA fallback: this is a client-side-routed React app (BrowserRouter), so paths
 # like /dashboard, /sales-orders, etc. only exist in the browser router, not as
