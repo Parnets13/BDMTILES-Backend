@@ -138,7 +138,7 @@ router.get('/site-settings', async (_req, res) => {
 
 router.put('/site-settings', async (req, res) => {
   try {
-    const editable = ['logo', 'brandName', 'brandTagline', 'phoneNumber', 'phoneLabel'];
+    const editable = ['logo', 'brandBanner', 'brandName', 'brandTagline', 'phoneNumber', 'phoneLabel'];
     const update = { updatedBy: req.user._id };
     for (const key of editable) {
       if (req.body?.[key] !== undefined) update[key] = String(req.body[key]);

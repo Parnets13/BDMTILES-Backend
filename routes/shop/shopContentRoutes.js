@@ -286,6 +286,7 @@ router.get('/', async (_req, res) => {
       data: {
         siteSettings: {
           logo: settings?.logo || '',
+          brandBanner: settings?.brandBanner || '',
           brandName: settings?.brandName || 'BDM TILES',
           brandTagline: settings?.brandTagline || 'BISHNOI CERAMICS',
           phoneNumber: settings?.phoneNumber || '',
