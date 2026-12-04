@@ -1,5 +1,7 @@
 import { Router } from 'express';
+import crypto from 'crypto';
 import mongoose from 'mongoose';
+import Razorpay from 'razorpay';
 import CustomerWallet from '../../models/CustomerWallet.js';
 import WalletTransaction from '../../models/WalletTransaction.js';
 import SalesOrder from '../../models/SalesOrder.js';
@@ -8,6 +10,22 @@ import { getOrCreateWallet, applyWalletTransaction } from '../../services/wallet
 
 const router = Router();
 router.use(protectCustomer);
+
+// Lazily initialised Razorpay instance (same pattern as shopPaymentRoutes).
+let razorpay;
+const getRazorpay = () => {
+  if (!razorpay) {
+    const keyId = process.env.RAZORPAY_KEY_ID;
+    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    if (!keyId || !keySecret) {
+      console.error('[wallet] RAZORPAY keys missing from environment');
+      throw Object.assign(new Error('Payment gateway is not configured. Please contact support.'), { status: 503 });
+    }
+    console.log('[wallet] Razorpay instance created for key:', keyId.slice(0, 12) + '...');
+    razorpay = new Razorpay({ key_id: keyId, key_secret: keySecret });
+  }
+  return razorpay;
+};
 
 // GET /api/v1/shop/wallet — current customer's balance + summary
 router.get('/', async (req, res) => {
@@ -161,6 +179,112 @@ router.post('/topup-request', async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ─── POST /api/v1/shop/wallet/topup-razorpay/create ───────────────────────────
+// Step 1: create a Razorpay order for the wallet top-up amount.
+// body: { amount: number }  (in rupees, min ₹1)
+router.post('/topup-razorpay/create', async (req, res) => {
+  const phone = req.customer?.contactNumber || 'unknown';
+  const amount = Number(req.body?.amount);
+  console.log(`[wallet] topup-razorpay/create customer=${phone} amount=₹${amount}`);
+
+  if (!Number.isFinite(amount) || amount < 1) {
+    return res.status(422).json({ success: false, message: 'Enter a valid amount (min ₹1).' });
+  }
+
+  try {
+    const amountPaise = Math.round(amount * 100);
+    const rzp = getRazorpay();
+    const rzpOrder = await rzp.orders.create({
+      amount: amountPaise,
+      currency: 'INR',
+      receipt: `wallet_topup_${req.customer._id}_${Date.now()}`,
+      notes: {
+        customerId: String(req.customer._id),
+        customerPhone: phone,
+        type: 'wallet_topup',
+      },
+    });
+    console.log(`[wallet] Razorpay order created: ${rzpOrder.id} amount=${amountPaise}p`);
+
+    return res.status(201).json({
+      success: true,
+      data: {
+        razorpayOrderId: rzpOrder.id,
+        amount: amountPaise,
+        currency: 'INR',
+        key: process.env.RAZORPAY_KEY_ID,
+        customerName: req.customer.name || '',
+        customerPhone: phone,
+      },
+    });
+  } catch (error) {
+    console.error(`[wallet] topup-razorpay/create ERROR: ${error.message}`);
+    return res.status(error.status || 500).json({ success: false, message: error.message });
+  }
+});
+
+// ─── POST /api/v1/shop/wallet/topup-razorpay/verify ───────────────────────────
+// Step 2: verify Razorpay signature, then credit BDM Cash to the wallet.
+// body: { razorpayOrderId, razorpayPaymentId, razorpaySignature, amount }
+router.post('/topup-razorpay/verify', async (req, res) => {
+  const { razorpayOrderId, razorpayPaymentId, razorpaySignature, amount } = req.body || {};
+  const phone = req.customer?.contactNumber || 'unknown';
+  console.log(`[wallet] topup-razorpay/verify customer=${phone} paymentId=${razorpayPaymentId} amount=₹${amount}`);
+
+  if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature || !amount) {
+    return res.status(422).json({ success: false, message: 'Missing payment verification fields.' });
+  }
+
+  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  if (!keySecret) {
+    console.error('[wallet] RAZORPAY_KEY_SECRET missing');
+    return res.status(503).json({ success: false, message: 'Payment gateway is not configured.' });
+  }
+
+  // HMAC-SHA256 signature verification.
+  const expectedSignature = crypto
+    .createHmac('sha256', keySecret)
+    .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+    .digest('hex');
+
+  if (expectedSignature !== razorpaySignature) {
+    console.error(`[wallet] signature MISMATCH for paymentId=${razorpayPaymentId}`);
+    return res.status(400).json({ success: false, message: 'Payment verification failed. Please contact support.' });
+  }
+  console.log(`[wallet] signature valid — crediting ₹${amount} to customer=${phone}`);
+
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      await getOrCreateWallet(req.customer._id, { session });
+      result = await applyWalletTransaction({
+        customerId: req.customer._id,
+        type: 'credit',
+        amount: Number(amount),
+        reason: 'manual_credit',
+        description: `Wallet top-up via Razorpay (${razorpayPaymentId})`,
+        session,
+      });
+    });
+    console.log(`[wallet] ₹${amount} credited — new balance=₹${result.wallet.balance} paymentId=${razorpayPaymentId}`);
+
+    return res.json({
+      success: true,
+      message: `₹${Number(amount).toLocaleString('en-IN')} added to your BDM Cash wallet.`,
+      data: {
+        balance: result.wallet.balance,
+        amount: Number(amount),
+      },
+    });
+  } catch (error) {
+    console.error(`[wallet] topup-razorpay/verify ERROR: ${error.message}`);
+    return res.status(error.status || 500).json({ success: false, message: error.message });
+  } finally {
+    await session.endSession();
   }
 });
 
