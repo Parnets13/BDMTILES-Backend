@@ -3,15 +3,7 @@
  *
  * Flow:
  *  1. POST /shop/payment/create-order
- *     — creates an order on the backend (inventory reserved, status pending_payment),
- *       then creates a Razorpay order and returns { razorpayOrderId, amount, currency,
- *       key, orderNumber } to the frontend.
- *
  *  2. POST /shop/payment/verify
- *     — verifies the Razorpay payment signature and marks the SalesOrder as paid.
- *       Returns the order number so the frontend can redirect to the success page.
- *
- * Both routes are protected by protectCustomer (JWT cookie auth).
  */
 
 import { Router } from 'express';
@@ -32,26 +24,23 @@ import { protectCustomer } from '../../middleware/customerAuth.js';
 const router = Router();
 router.use(protectCustomer);
 
-// Razorpay is initialised lazily on first use so a missing key does not crash the
-// server at startup — only the payment routes fail, everything else keeps working.
 let razorpay;
 const getRazorpay = () => {
   if (!razorpay) {
     const keyId = process.env.RAZORPAY_KEY_ID;
     const keySecret = process.env.RAZORPAY_KEY_SECRET;
     if (!keyId || !keySecret) {
+      console.error('[payment] RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET missing from environment');
       throw Object.assign(new Error('Payment gateway is not configured. Please contact support.'), { status: 503 });
     }
+    console.log('[payment] Razorpay instance created for key:', keyId.slice(0, 12) + '...');
     razorpay = new Razorpay({ key_id: keyId, key_secret: keySecret });
   }
   return razorpay;
 };
 
-// Same reservation TTL as shopOrderRoutes.
 const ONLINE_RESERVATION_TTL_HOURS = Number(process.env.ONLINE_RESERVATION_TTL_HOURS || 48);
 
-// Pre-checks stock without touching the database, mirroring assertOnlineStockAvailable
-// in shopOrderRoutes so cart / checkout / payment all agree on availability.
 const assertOnlineStockAvailable = async (items, { branchId, session }) => {
   const required = new Map();
   for (const item of items) {
@@ -73,11 +62,13 @@ const assertOnlineStockAvailable = async (items, { branchId, session }) => {
   const shortfalls = [];
   for (const need of required.values()) {
     const available = availableByProduct.get(String(need.product)) || 0;
+    console.log(`[payment] stock check — ${need.productName}: need=${need.quantity} available=${available}`);
     if (need.quantity - available > QUANTITY_TOLERANCE) {
       shortfalls.push({ productName: need.productName, requested: need.quantity, available: Math.max(0, available) });
     }
   }
   if (shortfalls.length) {
+    console.warn('[payment] stock shortfalls:', shortfalls);
     const detail = shortfalls
       .map((s) => (s.available > 0
         ? `${s.productName}: only ${s.available} available (you asked for ${s.requested})`
@@ -90,15 +81,18 @@ const assertOnlineStockAvailable = async (items, { branchId, session }) => {
 };
 
 // ─── POST /api/v1/shop/payment/create-order ───────────────────────────────────
-// Creates a SalesOrder (status=pending_payment) + a Razorpay order.
-// body: { items:[{ productId, quantity }], deliveryAddress, name?, notes? }
 router.post('/create-order', async (req, res) => {
+  const phone = req.customer?.contactNumber || 'unknown';
+  console.log(`[payment] create-order — customer=${phone} items=${JSON.stringify(req.body?.items)}`);
+
   const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
   if (rawItems.length === 0) {
+    console.warn('[payment] create-order rejected — empty cart');
     return res.status(422).json({ success: false, message: 'Your cart is empty.' });
   }
   const deliveryAddress = String(req.body?.deliveryAddress || req.customer.deliveryAddress || '').trim();
   if (!deliveryAddress) {
+    console.warn('[payment] create-order rejected — no delivery address');
     return res.status(422).json({ success: false, message: 'A delivery address is required.' });
   }
 
@@ -107,41 +101,42 @@ router.post('/create-order', async (req, res) => {
     let order;
     await session.withTransaction(async () => {
       const branchId = await getOnlineBranchId();
+      console.log(`[payment] using branch: ${branchId}`);
 
-      // Validate products are online-visible (server owns pricing).
       const submittedProductIds = rawItems.map((i) => i.productId).filter(mongoose.isValidObjectId);
       const products = await Product.find({ _id: { $in: submittedProductIds }, status: 'active', onlineVisible: true })
         .select('_id').session(session).lean();
       const allowed = new Set(products.map((p) => String(p._id)));
+      console.log(`[payment] submitted=${submittedProductIds.length} allowed=${allowed.size}`);
 
       const items = rawItems.map((i, index) => {
-        if (!mongoose.isValidObjectId(i.productId) || !allowed.has(String(i.productId))) {
+        if (!mongoose.isValidObjectId(i.productId) || !allowed.has(String(i.productId)))
           throw Object.assign(new Error(`Item ${index + 1} is not available online.`), { status: 422 });
-        }
         const quantity = Number(i.quantity);
-        if (!Number.isFinite(quantity) || quantity <= 0) {
+        if (!Number.isFinite(quantity) || quantity <= 0)
           throw Object.assign(new Error(`Item ${index + 1} has an invalid quantity.`), { status: 422 });
-        }
         return { product: i.productId, quantity, unit: 'Box' };
       });
 
+      console.log('[payment] pricing items...');
       const priced = await deriveOrderPricing({
         branchId, scope: 'walk_in', orderType: 'online', preferredTier: 'mrp',
         pricingDate: new Date(), items, session,
       });
+      console.log(`[payment] priced — grandTotal=₹${priced.grandTotal} subtotal=₹${priced.subtotal} items=${priced.items.length}`);
 
       const orderNumber = await generateBranchNumber(branchId, 'salesOrder', new Date(), { session });
+      console.log(`[payment] generated orderNumber: ${orderNumber}`);
 
-      // Best warehouse bucket per product (same logic as shopOrderRoutes).
       const branchWarehouses = await Warehouse.find({ branch: branchId })
         .sort({ type: 1, createdAt: 1 }).select('_id').session(session).lean();
-      if (!branchWarehouses.length) {
-        throw Object.assign(new Error('Online ordering is temporarily unavailable. Please try again later.'), { status: 503 });
-      }
+      if (!branchWarehouses.length)
+        throw Object.assign(new Error('Online ordering is temporarily unavailable.'), { status: 503 });
+
       const fallbackWarehouse = branchWarehouses[0]._id;
-      const productIds = priced.items.map((i) => i.product);
-      const normalizedIds = productIds.map((id) =>
-        typeof id === 'string' && mongoose.isValidObjectId(id) ? new mongoose.Types.ObjectId(id) : id,
+      const normalizedIds = priced.items.map((i) =>
+        typeof i.product === 'string' && mongoose.isValidObjectId(i.product)
+          ? new mongoose.Types.ObjectId(i.product) : i.product,
       );
       const warehouseIds = branchWarehouses.map((w) => w._id);
       const bestBuckets = await Stock.aggregate([
@@ -150,6 +145,8 @@ router.post('/create-order', async (req, res) => {
         { $group: { _id: '$product', warehouse: { $first: '$warehouse' }, shade: { $first: '$shade' }, batch: { $first: '$batch' } } },
       ]).session(session);
       const bucketByProduct = new Map(bestBuckets.map((b) => [String(b._id), { warehouse: b.warehouse, shade: b.shade || '', batch: b.batch || '' }]));
+      console.log(`[payment] bucket assignments: ${bucketByProduct.size}/${priced.items.length} products have stock buckets`);
+
       priced.items.forEach((item) => {
         const assigned = bucketByProduct.get(String(item.product));
         if (assigned) {
@@ -164,64 +161,43 @@ router.post('/create-order', async (req, res) => {
       });
 
       await assertOnlineStockAvailable(priced.items, { branchId, session });
+      console.log('[payment] stock check passed');
 
       [order] = await SalesOrder.create([{
-        orderNumber,
-        branch: branchId,
-        orderDate: new Date(),
+        orderNumber, branch: branchId, orderDate: new Date(),
         customerName: (req.body?.name || req.customer.name || '').trim(),
-        customerPhone: req.customer.contactNumber,
-        orderType: 'online',
-        items: priced.items,
-        subtotal: priced.subtotal,
-        totalDiscount: priced.totalDiscount,
-        totalSchemeDiscount: priced.totalSchemeDiscount,
-        totalTax: priced.totalTax,
-        freightCharges: priced.freightCharges,
-        loadingCharges: priced.loadingCharges,
-        installationCharges: priced.installationCharges,
-        otherCharges: priced.otherCharges,
-        roundOff: priced.roundOff,
-        grandTotal: priced.grandTotal,
-        balanceAmount: priced.grandTotal,
-        // pending_payment: order exists and stock is reserved, but money not received yet.
-        // The verify endpoint flips this to 'paid' + status to 'confirmed'.
-        paymentStatus: 'pending',
-        status: 'confirmed',
-        confirmationRequested: true,
-        approvalStatus: 'not_required',
-        deliveryAddress,
+        customerPhone: req.customer.contactNumber, orderType: 'online',
+        items: priced.items, subtotal: priced.subtotal, totalDiscount: priced.totalDiscount,
+        totalSchemeDiscount: priced.totalSchemeDiscount, totalTax: priced.totalTax,
+        freightCharges: priced.freightCharges, loadingCharges: priced.loadingCharges,
+        installationCharges: priced.installationCharges, otherCharges: priced.otherCharges,
+        roundOff: priced.roundOff, grandTotal: priced.grandTotal, balanceAmount: priced.grandTotal,
+        paymentStatus: 'pending', status: 'confirmed', confirmationRequested: true,
+        approvalStatus: 'not_required', deliveryAddress,
         remarks: `Online order placed by ${req.customer.contactNumber}.${req.body?.notes ? ` Note: ${String(req.body.notes).trim()}` : ''} [Payment: Razorpay — pending verification]`,
         tallySyncStatus: 'not_synced',
       }], { session });
+      console.log(`[payment] SalesOrder created: ${order._id} orderNumber=${orderNumber}`);
 
       await reserveSalesOrderInventory(order, { session, expiresInHours: ONLINE_RESERVATION_TTL_HOURS });
+      console.log(`[payment] inventory reserved for order ${orderNumber}`);
 
-      await Customer.updateOne(
-        { _id: req.customer._id },
-        { $set: { deliveryAddress, lastPurchaseDate: new Date() } },
-        { session },
-      );
+      await Customer.updateOne({ _id: req.customer._id }, { $set: { deliveryAddress, lastPurchaseDate: new Date() } }, { session });
     });
 
-    // Razorpay amount is in paise (₹1 = 100 paise).
+    // Create Razorpay order
     const amountPaise = Math.round(order.grandTotal * 100);
+    console.log(`[payment] creating Razorpay order — amount=${amountPaise} paise (₹${order.grandTotal})`);
     const rzp = getRazorpay();
     const rzpOrder = await rzp.orders.create({
       amount: amountPaise,
       currency: 'INR',
       receipt: order.orderNumber,
-      notes: {
-        orderNumber: order.orderNumber,
-        customerPhone: req.customer.contactNumber,
-      },
+      notes: { orderNumber: order.orderNumber, customerPhone: req.customer.contactNumber },
     });
+    console.log(`[payment] Razorpay order created: ${rzpOrder.id} for BDM order ${order.orderNumber}`);
 
-    // Persist the Razorpay order ID on the SalesOrder so verify can look it up.
-    await SalesOrder.updateOne(
-      { _id: order._id },
-      { $set: { razorpayOrderId: rzpOrder.id } },
-    );
+    await SalesOrder.updateOne({ _id: order._id }, { $set: { razorpayOrderId: rzpOrder.id } });
 
     return res.status(201).json({
       success: true,
@@ -236,6 +212,7 @@ router.post('/create-order', async (req, res) => {
       },
     });
   } catch (error) {
+    console.error(`[payment] create-order ERROR — ${error.message}`, error.code || '', error.status || 500);
     return res.status(error.status || (['CastError', 'ValidationError'].includes(error.name) ? 422 : 500)).json({
       success: false,
       ...(typeof error.code === 'string' ? { code: error.code } : {}),
@@ -248,31 +225,33 @@ router.post('/create-order', async (req, res) => {
 });
 
 // ─── POST /api/v1/shop/payment/verify ─────────────────────────────────────────
-// Verifies Razorpay signature and marks the order as paid.
-// body: { razorpayOrderId, razorpayPaymentId, razorpaySignature, orderNumber }
 router.post('/verify', async (req, res) => {
   const { razorpayOrderId, razorpayPaymentId, razorpaySignature, orderNumber } = req.body || {};
+  const phone = req.customer?.contactNumber || 'unknown';
+  console.log(`[payment] verify — customer=${phone} orderNumber=${orderNumber} razorpayOrderId=${razorpayOrderId} razorpayPaymentId=${razorpayPaymentId}`);
 
   if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature || !orderNumber) {
+    console.warn('[payment] verify rejected — missing fields');
     return res.status(422).json({ success: false, message: 'Missing payment verification fields.' });
   }
 
-  // HMAC-SHA256 signature verification — this is the only authoritative check.
-  // Never skip this or trust the payment ID alone.
   const keySecret = process.env.RAZORPAY_KEY_SECRET;
   if (!keySecret) {
+    console.error('[payment] verify — RAZORPAY_KEY_SECRET not set');
     return res.status(503).json({ success: false, message: 'Payment gateway is not configured.' });
   }
+
   const expectedSignature = crypto
     .createHmac('sha256', keySecret)
     .update(`${razorpayOrderId}|${razorpayPaymentId}`)
     .digest('hex');
 
   if (expectedSignature !== razorpaySignature) {
+    console.error(`[payment] verify FAILED — signature mismatch for orderNumber=${orderNumber}`);
     return res.status(400).json({ success: false, message: 'Payment verification failed. Please contact support.' });
   }
+  console.log(`[payment] signature valid for ${orderNumber}`);
 
-  // Signature valid — mark the order as paid.
   const order = await SalesOrder.findOne({
     orderNumber,
     orderType: 'online',
@@ -280,25 +259,23 @@ router.post('/verify', async (req, res) => {
   });
 
   if (!order) {
+    console.error(`[payment] verify — order not found: ${orderNumber} customer=${phone}`);
     return res.status(404).json({ success: false, message: 'Order not found.' });
   }
 
   if (order.paymentStatus === 'paid') {
-    // Idempotent: already verified (e.g. webhook + client both called verify).
+    console.log(`[payment] verify — order ${orderNumber} already marked paid (idempotent)`);
     return res.json({ success: true, data: { orderNumber: order.orderNumber, status: order.status } });
   }
 
   order.paymentStatus = 'paid';
   order.balanceAmount = 0;
   order.advanceAmount = order.grandTotal;
-  // Append payment reference to remarks so it is traceable in the CRM.
   order.remarks = `${order.remarks || ''} | Razorpay payment confirmed: ${razorpayPaymentId} (order: ${razorpayOrderId})`.trim();
   await order.save();
+  console.log(`[payment] order ${orderNumber} marked PAID — razorpayPaymentId=${razorpayPaymentId}`);
 
-  return res.json({
-    success: true,
-    data: { orderNumber: order.orderNumber, status: order.status },
-  });
+  return res.json({ success: true, data: { orderNumber: order.orderNumber, status: order.status } });
 });
 
 export default router;
