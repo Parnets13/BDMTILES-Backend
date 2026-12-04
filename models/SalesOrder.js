@@ -182,6 +182,8 @@ const salesOrderSchema = new mongoose.Schema(
     tallyGUID: String,
     tallySyncDate: Date,
     tallySyncError: String,
+    razorpayOrderId: { type: String, default: '' },
+    razorpayPaymentId: { type: String, default: '' },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   },
   { timestamps: true }
