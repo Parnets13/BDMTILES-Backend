@@ -101,10 +101,17 @@ export async function sendOtpSms(mobile, otp) {
   return sendSms(mobile, text);
 }
 
-// Add further helpers here as the product grows, for example:
-// export async function sendOrderConfirmationSms(mobile, orderId) { … }
-// export async function sendDispatchAlertSms(mobile, trackingNo)  { … }
-// export async function sendPaymentReceiptSms(mobile, amount)     { … }
+/**
+ * Sends a Registration OTP SMS using the DLT-approved registration template.
+ *
+ * @param {string} mobile - 10-digit mobile number
+ * @param {string} otp    - OTP string (e.g. '482910')
+ * @returns {Promise<SmsSendResult>}
+ */
+export async function sendRegistrationOtpSms(mobile, otp) {
+  const text = `Dear Customer, your OTP to register with BDMTILES is ${otp}. Valid for 10 minutes. Do not share it with anyone. BDMTILES`;
+  return sendSms(mobile, text);
+}
 
 // ── Internal HTTP helper ──────────────────────────────────────────────────────
 

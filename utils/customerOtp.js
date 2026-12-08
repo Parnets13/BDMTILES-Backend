@@ -1,66 +1,87 @@
 /**
- * Customer login OTP store.
+ * Customer OTP store — login and registration use separate records.
  *
- * In development (or when CUSTOMER_OTP_FIXED is set) a fixed OTP is accepted so
- * the storefront login flow can be demoed without an SMS provider. In
- * production, set CUSTOMER_OTP_FIXED='' and ensure SMS_* env vars are configured
- * so the real gateway fires.
+ * Keys in the store are  "<purpose>:<phone>"  so a login OTP and a
+ * registration OTP for the same number never collide.
  *
- * Storage is in-memory (Map). Fine for a single instance; swap for Redis if the
- * backend is horizontally scaled.
+ * In development set CUSTOMER_OTP_FIXED=123456 in .env to skip SMS.
+ * In production leave it blank and set RAPIDSMS_API_KEY.
+ *
+ * Storage is in-memory (Map). Fine for a single instance; swap for Redis
+ * if the backend is horizontally scaled.
  */
-import { sendOtpSms } from './smsGateway.js';
 
-const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes — matches DLT template
-const store = new Map(); // phone -> { otp, expiresAt, attempts }
+import { sendOtpSms, sendRegistrationOtpSms } from './smsGateway.js';
 
-const fixedOtp = () => {
-  // Only returns a value when explicitly set in .env (dev/staging only).
-  // Never defaults to anything — blank or missing means random OTP.
-  const value = process.env.CUSTOMER_OTP_FIXED;
-  return value || '';
-};
+const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes — matches both DLT templates
+const store = new Map(); // "<purpose>:<phone>" -> { otp, expiresAt, attempts }
 
-const randomOtp = () => String(Math.floor(100000 + Math.random() * 900000)); // 6-digit
+const VALID_PURPOSES = ['login', 'registration'];
+
+const fixedOtp  = ()        => process.env.CUSTOMER_OTP_FIXED || '';
+const randomOtp = ()        => String(Math.floor(100000 + Math.random() * 900000));
+const otpKey    = (p, ph)   => `${p}:${ph}`;
 
 export const normalizePhone = (phone) => String(phone || '').replace(/[^\d]/g, '').slice(-10);
+export const isValidPhone   = (phone) => /^\d{10}$/.test(normalizePhone(phone));
 
-export const isValidPhone = (phone) => /^\d{10}$/.test(normalizePhone(phone));
-
-export async function issueOtp(phone) {
+/**
+ * Issue an OTP for the given phone and purpose ('login' | 'registration').
+ * Sends via RapidSMS when RAPIDSMS_API_KEY is set; otherwise relies on
+ * CUSTOMER_OTP_FIXED for local dev.
+ *
+ * @throws {Error} when SMS delivery fails in production
+ */
+export async function issueOtp(phone, purpose = 'login') {
   const key = normalizePhone(phone);
-  const otp = fixedOtp() || randomOtp();
-  store.set(key, { otp, expiresAt: Date.now() + OTP_TTL_MS, attempts: 0 });
 
-  // Send via RapidSMS when RAPIDSMS_API_KEY is configured (i.e. production / staging).
-  // In dev, CUSTOMER_OTP_FIXED is set so we skip the network call.
+  if (!isValidPhone(key))             throw new Error('Invalid mobile number.');
+  if (!VALID_PURPOSES.includes(purpose)) throw new Error('Invalid OTP purpose.');
+
+  const otp    = fixedOtp() || randomOtp();
+  const storeKey = otpKey(purpose, key);
+
+  store.set(storeKey, { otp, expiresAt: Date.now() + OTP_TTL_MS, attempts: 0 });
+
   if (process.env.RAPIDSMS_API_KEY) {
-    const result = await sendOtpSms(key, otp);
+    const send  = purpose === 'registration' ? sendRegistrationOtpSms : sendOtpSms;
+    const result = await send(key, otp);
     if (!result.success) {
-      store.delete(key);
-      console.error(`[customerOtp] SMS delivery failed for ${key}:`, result.error);
+      store.delete(storeKey);
+      console.error(`[customerOtp] ${purpose} SMS failed for ${key}:`, result.error);
       throw new Error('Unable to send OTP. Please try again.');
     }
+    console.log(`[customerOtp] ${purpose} OTP sent to ${key}`);
   }
 
-  // Only expose the OTP in the response when a fixed dev OTP is configured.
+  // Only return devOtp when a fixed OTP is explicitly configured (dev only).
   return { devOtp: fixedOtp() ? otp : undefined };
 }
 
-export function verifyOtp(phone, otp) {
-  const key = normalizePhone(phone);
-  const record = store.get(key);
+/**
+ * Verify an OTP for the given phone and purpose.
+ * Returns { ok: true } on success, { ok: false, reason } on failure.
+ */
+export function verifyOtp(phone, otp, purpose = 'login') {
+  const key      = normalizePhone(phone);
+  const storeKey = otpKey(purpose, key);
+  const record   = store.get(storeKey);
+
   if (!record) return { ok: false, reason: 'Please request an OTP first.' };
+
   if (Date.now() > record.expiresAt) {
-    store.delete(key);
+    store.delete(storeKey);
     return { ok: false, reason: 'OTP expired. Please request a new one.' };
   }
+
   record.attempts += 1;
   if (record.attempts > 5) {
-    store.delete(key);
+    store.delete(storeKey);
     return { ok: false, reason: 'Too many attempts. Please request a new OTP.' };
   }
+
   if (String(otp).trim() !== record.otp) return { ok: false, reason: 'Incorrect OTP.' };
-  store.delete(key);
+
+  store.delete(storeKey);
   return { ok: true };
 }
