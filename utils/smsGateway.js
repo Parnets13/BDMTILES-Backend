@@ -69,6 +69,7 @@ export async function sendSms(mobile, message) {
   url.searchParams.set('text',     message);
 
   try {
+    console.log(`[smsGateway] Sending to ${mobile}: ${url.toString()}`);
     const body = await get(url.toString());
     const json = JSON.parse(body);
 
@@ -99,9 +100,7 @@ export async function sendSms(mobile, message) {
  * @returns {Promise<SmsSendResult>}
  */
 export async function sendOtpSms(mobile, otp) {
-  const text =
-    `Dear Customer, your OTP to log in to BDMTILES is ${otp}.` +
-    ` Valid for 10 minutes. Do not share it with anyone.`;
+  const text = `Dear Customer, your OTP to log in to BDMTILES is ${otp}. Valid for 10 minutes. Do not share it with anyone.`;
   return sendSms(mobile, text);
 }
 
