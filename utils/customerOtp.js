@@ -11,16 +11,17 @@
  */
 import { sendOtpSms } from './smsGateway.js';
 
-const OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes — matches DLT template
 const store = new Map(); // phone -> { otp, expiresAt, attempts }
 
 const fixedOtp = () => {
-  // Defaults to '1234' unless explicitly overridden. Set to '' to force random.
+  // Only returns a value when explicitly set in .env (dev/staging only).
+  // Never defaults to anything — blank or missing means random OTP.
   const value = process.env.CUSTOMER_OTP_FIXED;
-  return value === undefined ? '1234' : value;
+  return value || '';
 };
 
-const randomOtp = () => String(Math.floor(1000 + Math.random() * 9000));
+const randomOtp = () => String(Math.floor(100000 + Math.random() * 900000)); // 6-digit
 
 export const normalizePhone = (phone) => String(phone || '').replace(/[^\d]/g, '').slice(-10);
 
@@ -32,18 +33,17 @@ export async function issueOtp(phone) {
   store.set(key, { otp, expiresAt: Date.now() + OTP_TTL_MS, attempts: 0 });
 
   // Send via RapidSMS when RAPIDSMS_API_KEY is configured (i.e. production / staging).
-  // In dev, CUSTOMER_OTP_FIXED is set so we skip the network call and return
-  // the OTP in the response body for easy testing.
+  // In dev, CUSTOMER_OTP_FIXED is set so we skip the network call.
   if (process.env.RAPIDSMS_API_KEY) {
     const result = await sendOtpSms(key, otp);
     if (!result.success) {
+      store.delete(key);
       console.error(`[customerOtp] SMS delivery failed for ${key}:`, result.error);
-      // Do NOT abort — the OTP is stored; the caller can still verify it manually
-      // in dev, or the user can retry. A failed SMS should not block the endpoint.
+      throw new Error('Unable to send OTP. Please try again.');
     }
   }
 
-  // Only expose the OTP in the response when a fixed/dev OTP is configured.
+  // Only expose the OTP in the response when a fixed dev OTP is configured.
   return { devOtp: fixedOtp() ? otp : undefined };
 }
 
