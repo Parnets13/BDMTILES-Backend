@@ -27,7 +27,6 @@
  */
 
 import https from 'https';
-import { URL } from 'url';
 
 // ── Core transport ────────────────────────────────────────────────────────────
 
@@ -61,16 +60,14 @@ export async function sendSms(mobile, message) {
     return { success: false, error: `Missing env vars: ${missing.join(', ')}` };
   }
 
-  const url = new URL(baseUrl);
-  url.searchParams.set('apikey',   apiKey);
-  url.searchParams.set('route',    route);
-  url.searchParams.set('sender',   senderId);
-  url.searchParams.set('mobileno', mobile);
-  url.searchParams.set('text',     message);
+  // Build the URL manually with encodeURIComponent so spaces become %20 (not +)
+  // and commas become %2C — matching exactly what Postman sends.
+  const qs = `apikey=${encodeURIComponent(apiKey)}&route=${encodeURIComponent(route)}&sender=${encodeURIComponent(senderId)}&mobileno=${encodeURIComponent(mobile)}&text=${encodeURIComponent(message)}`;
+  const finalUrl = `${baseUrl}?${qs}`;
 
   try {
-    console.log(`[smsGateway] Sending to ${mobile}: ${url.toString()}`);
-    const body = await get(url.toString());
+    console.log(`[smsGateway] Sending to ${mobile}: ${finalUrl}`);
+    const body = await get(finalUrl);
     const json = JSON.parse(body);
 
     // RapidSMS success payload:
