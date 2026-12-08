@@ -43,7 +43,7 @@ export async function issueOtp(phone, purpose = 'login') {
 
   store.set(storeKey, { otp, expiresAt: Date.now() + OTP_TTL_MS, attempts: 0 });
 
-  if (process.env.RAPIDSMS_API_KEY) {
+  if (process.env.RAPIDSMS_API_KEY && !fixedOtp()) {
     const send  = purpose === 'registration' ? sendRegistrationOtpSms : sendOtpSms;
     const result = await send(key, otp);
     if (!result.success) {
