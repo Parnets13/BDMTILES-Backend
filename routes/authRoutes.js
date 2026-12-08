@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import rateLimit from 'express-rate-limit';
 import User from '../models/User.js';
 import OtpChallenge from '../models/OtpChallenge.js';
+import { canonicalPhone } from '../utils/phone.js';
 import { generateToken, verifyRefreshToken } from '../utils/jwt.js';
 import { authenticateOnly, buildAuthUser } from '../middleware/auth.js';
 import {
@@ -289,6 +290,148 @@ router.post('/otp/verify', otpVerifyLimiter, async (req, res) => {
     return res.json({ success: true, message: 'Login successful', token, user: userObj });
   } catch (error) {
     console.error('OTP verify error:', error.message);
+    return res.status(500).json({ success: false, message: 'Login failed.' });
+  }
+});
+
+// ── POST /auth/login-otp/request  { email, password } ────────────────────────
+// Step 1 of the web portal 2-FA login: validate credentials, then send a 6-digit
+// OTP to the user's registered phone. Returns a masked phone so the UI can show
+// "OTP sent to ****1234". Does NOT issue a session token yet.
+router.post('/login-otp/request', loginLimiter, async (req, res) => {
+  try {
+    const identifier = String(req.body?.email || '').trim().toLowerCase();
+    const password   = String(req.body?.password || '');
+    if (!identifier || !password) {
+      return res.status(400).json({ success: false, message: 'Email and password are required.' });
+    }
+
+    const user = await User.findOne({
+      $or: [{ email: identifier }, { username: identifier }],
+    }).select('+password phone phoneNormalized');
+
+    // Generic denial — same message whether user doesn't exist or password is wrong.
+    if (!user) return invalidCredentials(res);
+    await resetExpiredLock(user);
+    if (user.loginLockedUntil && user.loginLockedUntil > new Date()) return invalidCredentials(res);
+
+    if (!await user.comparePassword(password)) {
+      await recordFailedLogin(user._id);
+      return invalidCredentials(res);
+    }
+    if (user.status !== 'Active') return invalidCredentials(res);
+
+    // Credentials are valid. Clear any failed-attempt counter.
+    user.failedLoginAttempts = 0;
+    user.loginLockedUntil   = undefined;
+    await user.save({ validateBeforeSave: false });
+
+    const phone = user.phoneNormalized || canonicalPhone(user.phone || '');
+    if (!phone) {
+      return res.status(422).json({
+        success: false,
+        message: 'No phone number is registered on your account. Contact an administrator.',
+      });
+    }
+
+    // Issue OTP using the same OtpChallenge model (purpose: 'se_login' reused).
+    const code = sixDigitOtp();
+    const ttlMinutes = numberFromEnv('OTP_EXPIRE_MINUTES', 5);
+    await OtpChallenge.deleteMany({ user: user._id, purpose: 'web_login', consumedAt: null });
+    await OtpChallenge.create({
+      phone,
+      user: user._id,
+      codeHash: hashOtp(code, user._id),
+      purpose: 'se_login',   // reuses existing enum value
+      maxAttempts: numberFromEnv('OTP_MAX_ATTEMPTS', 5),
+      expiresAt: new Date(Date.now() + ttlMinutes * 60 * 1000),
+      ip:        String(req.ip || req.socket?.remoteAddress || '').slice(0, 100),
+      userAgent: String(req.get('user-agent') || '').slice(0, 500),
+    });
+
+    // Send via SMS gateway if configured; otherwise expose in dev.
+    let devOtp;
+    if (process.env.RAPIDSMS_API_KEY) {
+      const { sendOtpSms } = await import('../utils/smsGateway.js');
+      await sendOtpSms(phone.slice(-10), code);
+    } else if (exposeOtpCode()) {
+      devOtp = code;
+    }
+
+    const maskedPhone = phone.replace(/(\d{2})\d+(\d{4})$/, (_, a, b) => `${a}${'*'.repeat(phone.length - 6)}${b}`);
+    return res.json({
+      success: true,
+      message: `OTP sent to ${maskedPhone}.`,
+      maskedPhone,
+      ...(devOtp ? { devOtp } : {}),
+    });
+  } catch (error) {
+    console.error('login-otp/request error:', error.message);
+    return res.status(500).json({ success: false, message: 'Could not send OTP. Please try again.' });
+  }
+});
+
+// ── POST /auth/login-otp/verify  { email, otp } ───────────────────────────────
+// Step 2: verify OTP and issue the session token.
+router.post('/login-otp/verify', otpVerifyLimiter, async (req, res) => {
+  try {
+    const identifier = String(req.body?.email || '').trim().toLowerCase();
+    const code       = String(req.body?.otp   || '').trim();
+    if (!identifier || !/^\d{6}$/.test(code)) {
+      return res.status(400).json({ success: false, message: 'Email and 6-digit OTP are required.' });
+    }
+
+    const user = await User.findOne({
+      $or: [{ email: identifier }, { username: identifier }],
+      status: 'Active',
+    }).select('+refreshSessions role tokenVersion phoneNormalized phone');
+
+    if (!user) return invalidCredentials(res);
+
+    const phone = user.phoneNormalized || canonicalPhone(user.phone || '');
+    const challenge = await OtpChallenge.findOne({
+      user: user._id,
+      phone,
+      consumedAt: null,
+      expiresAt: { $gt: new Date() },
+    }).sort({ createdAt: -1 });
+
+    if (!challenge) {
+      return res.status(401).json({ success: false, message: 'OTP is invalid or has expired. Please request a new one.' });
+    }
+    if (challenge.attempts >= challenge.maxAttempts) {
+      await OtpChallenge.deleteOne({ _id: challenge._id });
+      return res.status(429).json({ success: false, message: 'Too many incorrect attempts. Request a new OTP.' });
+    }
+    if (hashOtp(code, user._id) !== challenge.codeHash) {
+      challenge.attempts += 1;
+      await challenge.save({ validateBeforeSave: false });
+      return res.status(401).json({ success: false, message: 'Incorrect OTP.' });
+    }
+
+    challenge.consumedAt = new Date();
+    await challenge.save({ validateBeforeSave: false });
+    await OtpChallenge.deleteMany({ user: user._id, consumedAt: null });
+
+    user.lastLogin = new Date();
+    const credential = createRefreshCredential(user, req);
+    user.refreshSessions = boundedSessions(user.refreshSessions, credential.session);
+    await user.save({ validateBeforeSave: false });
+
+    const token   = generateToken(user._id, user.role, user.tokenVersion || 0, 'otp');
+    const userObj = await buildAuthUser(user._id);
+    setRefreshCookie(res, credential.token);
+    logAuthEvent({
+      action:      'login',
+      user,
+      req,
+      description: `Signed in via web OTP as ${user.role}`,
+      metadata:    { method: 'web_otp' },
+    }).catch(() => {});
+
+    return res.json({ success: true, message: 'Login successful', token, user: userObj });
+  } catch (error) {
+    console.error('login-otp/verify error:', error.message);
     return res.status(500).json({ success: false, message: 'Login failed.' });
   }
 });
