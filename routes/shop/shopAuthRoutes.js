@@ -19,6 +19,20 @@ const publicCustomer = (customer) => ({
   deliveryAddress: customer.deliveryAddress || '',
 });
 
+// GET /api/v1/shop/auth/check-phone?phone=XXXXXXXXXX
+router.get('/check-phone', async (req, res) => {
+  try {
+    const phone = normalizePhone(req.query?.phone);
+    if (!isValidPhone(phone)) {
+      return res.status(422).json({ success: false, message: 'Enter a valid 10-digit mobile number.' });
+    }
+    const exists = await Customer.exists({ contactNumber: phone, status: 'active' });
+    return res.json({ success: true, data: { registered: !!exists } });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 // POST /api/v1/shop/auth/request-otp  { phone }
 router.post('/request-otp', async (req, res) => {
   try {
